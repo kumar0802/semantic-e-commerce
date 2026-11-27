@@ -62,17 +62,22 @@ def load_corpus(csv_path: str) -> pd.DataFrame:
 
 
 @st.cache_resource
-def build_tfidf_index(documents: list[str], preprocess_mode: str, stemmer, lemmatizer):
+def build_tfidf_index(
+    documents: tuple[str, ...],
+    preprocess_mode: str,
+    _stemmer: PorterStemmer,
+    _lemmatizer: WordNetLemmatizer,
+):
     if preprocess_mode == "none":
         vectorizer = TfidfVectorizer(stop_words="english", ngram_range=(1, 2))
     else:
-        tokenizer = build_tokenizer(preprocess_mode, stemmer, lemmatizer)
+        tokenizer = build_tokenizer(preprocess_mode, _stemmer, _lemmatizer)
         vectorizer = TfidfVectorizer(
             tokenizer=tokenizer,
             token_pattern=None,
             ngram_range=(1, 2),
         )
-    doc_matrix = vectorizer.fit_transform(documents)
+    doc_matrix = vectorizer.fit_transform(list(documents))
     return vectorizer, doc_matrix
 
 
