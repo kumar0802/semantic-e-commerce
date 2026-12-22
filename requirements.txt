@@ -1,6 +1,7 @@
 streamlit
+groq
+sentence-transformers
+scikit-learn
+matplotlib
 pandas
 numpy
-scikit-learn
-sentence-transformers
-matplotlib
