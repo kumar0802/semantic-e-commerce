@@ -1,12 +1,16 @@
 """
-TF-IDF vs Sentence-Embeddings semantic search on a fashion e-commerce corpus.
+TF-IDF vs Sentence-Embeddings semantic search on a fashion e-commerce corpus,
+augmented with Groq LLM analysis (RAG stylist + comparison + LLM-as-a-Judge).
 
 Run:  streamlit run app.py
 Needs fashion_ecommerce_corpus_100.csv (columns: doc_id, description) in the same
 folder as this file, or upload it from the sidebar.
 """
+import json
+import os
 from pathlib import Path
 
+from groq import Groq
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -29,6 +33,11 @@ st.set_page_config(page_title="TF-IDF vs Embeddings", page_icon="🔎", layout="
 # ----------------------------------------------------------------------------
 CSV_PATH = Path(__file__).parent / "fashion_ecommerce_corpus_100.csv"
 MODEL_NAME = "all-MiniLM-L6-v2"
+GROQ_MODELS = [
+    "openai/gpt-oss-20b",
+    "openai/gpt-oss-120b",
+    "qwen/qwen3.8-27b",
+]
 
 QUERIES = [
     "Something airy and sweat-friendly to wear on a hot humid beach holiday",
@@ -202,7 +211,7 @@ def confusion_figure(cm, title, k):
 
 
 # ----------------------------------------------------------------------------
-# UI helpers
+# UI & Groq helpers
 # ----------------------------------------------------------------------------
 def render_results(sim_row, k, doc_ids, documents, relevant_ids=None):
     top = np.argsort(sim_row)[::-1][:k]
@@ -216,13 +225,89 @@ def render_results(sim_row, k, doc_ids, documents, relevant_ids=None):
             st.caption("⚠️ No word overlap with the query (score is 0).")
 
 
+def format_top_k(sim_row, k, doc_ids, documents):
+    top = np.argsort(sim_row)[::-1][:k]
+    return "\n".join(
+        f"{rank}. [{doc_ids[idx]}] (score: {sim_row[idx]:.4f}): {documents[idx]}"
+        for rank, idx in enumerate(top, 1)
+    )
+
+
+def get_groq_client(api_key: str) -> Groq:
+    return Groq(api_key=api_key)
+
+
+def stream_groq_analysis(api_key, model_name, query, tfidf_row, embed_row, k, doc_ids, documents):
+    client = get_groq_client(api_key)
+    tfidf_text = format_top_k(tfidf_row, k, doc_ids, documents)
+    embed_text = format_top_k(embed_row, k, doc_ids, documents)
+
+    prompt = f"""You are an expert Information Retrieval analyst and fashion stylist.
+A user searched a fashion e-commerce catalog for:
+"{query}"
+
+Top-{k} TF-IDF (lexical) results:
+{tfidf_text}
+
+Top-{k} Sentence Embeddings (semantic) results:
+{embed_text}
+
+Respond concisely with:
+1. **Best Recommendation (RAG)**: Pick 1-2 best items from either list and explain why they fit.
+2. **Method Comparison**: Explain why TF-IDF vs. Sentence Embeddings agreed or disagreed (keyword overlap vs. semantic meaning).
+"""
+    stream = client.chat.completions.create(
+        model=model_name,
+        messages=[
+            {"role": "system", "content": "You are a concise, helpful search analyst and stylist."},
+            {"role": "user", "content": prompt},
+        ],
+        stream=True,
+    )
+    for chunk in stream:
+        delta = chunk.choices[0].delta.content if chunk.choices else None
+        if delta:
+            yield delta
+
+
+def judge_queries_with_groq(api_key, model_name, queries, tfidf_sim, embed_sim, k, doc_ids, documents):
+    client = get_groq_client(api_key)
+    doc_map = dict(zip(doc_ids, documents))
+    judgments = []
+
+    for q_idx, query in enumerate(queries):
+        top_t = np.argsort(tfidf_sim[q_idx])[::-1][:k]
+        top_e = np.argsort(embed_sim[q_idx])[::-1][:k]
+        candidate_ids = list(dict.fromkeys([doc_ids[i] for i in top_t] + [doc_ids[i] for i in top_e]))
+        candidates_text = "\n".join(f"- {cid}: {doc_map[cid]}" for cid in candidate_ids)
+
+        prompt = f"""Query: "{query}"
+Candidate fashion products:
+{candidates_text}
+
+Return ONLY a JSON object with key "relevant_doc_ids" containing a list of doc_ids that are genuinely relevant to the query."""
+        completion = client.chat.completions.create(
+            model=model_name,
+            messages=[
+                {"role": "system", "content": "You are a strict relevance judge. Output valid JSON only."},
+                {"role": "user", "content": prompt},
+            ],
+            response_format={"type": "json_object"},
+        )
+        raw = completion.choices[0].message.content or "{}"
+        parsed = json.loads(raw)
+        rel_ids = [d for d in parsed.get("relevant_doc_ids", []) if d in doc_map]
+        judgments.append(", ".join(rel_ids))
+    return judgments
+
+
 # ----------------------------------------------------------------------------
 # App
 # ----------------------------------------------------------------------------
 st.title("🔎 TF-IDF vs Sentence Embeddings")
 st.caption(
     f"Lexical search (TF-IDF + cosine) compared with semantic search "
-    f"(`{MODEL_NAME}` + cosine) on a fashion e-commerce corpus."
+    f"(`{MODEL_NAME}` + cosine) on a fashion e-commerce corpus, plus Groq LLM analysis."
 )
 
 doc_ids, documents = load_corpus()
@@ -234,24 +319,38 @@ K = st.sidebar.slider("Top-K results", min_value=1, max_value=10, value=3)
 st.sidebar.write(f"Corpus size: **{len(documents)}** documents")
 st.sidebar.write(f"Embedding model: `{MODEL_NAME}`")
 
+st.sidebar.divider()
+st.sidebar.header("Groq LLM")
+default_groq_key = st.secrets.get("GROQ_API_KEY", os.environ.get("GROQ_API_KEY", "")) if hasattr(st, "secrets") else os.environ.get("GROQ_API_KEY", "")
+groq_api_key = st.sidebar.text_input(
+    "Groq API Key",
+    type="password",
+    value=default_groq_key,
+    help="Get your key from console.groq.com/keys",
+)
+groq_model = st.sidebar.selectbox("Groq Model", GROQ_MODELS, index=0)
+
 # Pre-compute similarity matrices for the 10 test queries
 tfidf_sim, embed_sim = score_queries(QUERIES, documents)
 
 # ---- Editable ground-truth labels -----------------------------------------
+if "labels_df" not in st.session_state:
+    st.session_state.labels_df = pd.DataFrame(
+        {"Query": QUERIES, "Relevant doc IDs": [", ".join(r) for r in DEFAULT_RELEVANT]}
+    )
+
 with st.expander("✏️ Ground-truth relevance labels (used by the ✅/❌ marks and the Evaluation tab)"):
     st.caption(
         "Comma-separated doc IDs that you consider relevant for each query. "
         "The defaults are a draft: check them against your corpus."
     )
-    labels_default = pd.DataFrame(
-        {"Query": QUERIES, "Relevant doc IDs": [", ".join(r) for r in DEFAULT_RELEVANT]}
+    edited_labels = st.data_editor(
+        st.session_state.labels_df, disabled=["Query"], hide_index=True, key="labels_editor"
     )
-    labels_df = st.data_editor(
-        labels_default, disabled=["Query"], hide_index=True, key="labels_editor"
-    )
+    st.session_state.labels_df = edited_labels
 
 relevant_sets, unknown_ids = [], set()
-for cell in labels_df["Relevant doc IDs"]:
+for cell in st.session_state.labels_df["Relevant doc IDs"]:
     found = set()
     for token in str(cell).split(","):
         token = token.strip()
@@ -290,6 +389,20 @@ with tab_live:
             st.subheader("Sentence embeddings (semantic)")
             render_results(q_embed[0], K, doc_ids, documents)
 
+        st.divider()
+        st.subheader("✨ AI Search Analyst & Stylist (Groq)")
+        if not groq_api_key:
+            st.info("Enter your Groq API key in the sidebar to stream RAG recommendations and analysis.")
+        elif st.button("Analyze & Recommend with Groq", type="primary"):
+            try:
+                st.write_stream(
+                    stream_groq_analysis(
+                        groq_api_key, groq_model, query, q_tfidf[0], q_embed[0], K, doc_ids, documents
+                    )
+                )
+            except Exception as e:
+                st.error(f"Groq API Error: {e}")
+
 # ---- Tab 2: the 10 test queries ----------------------------------------------
 with tab_compare:
     st.caption("✅ = document is in your relevance labels, ❌ = it is not.")
@@ -326,8 +439,21 @@ with tab_compare:
 
 # ---- Tab 3: evaluation --------------------------------------------------------
 with tab_eval:
+    if groq_api_key and st.button("⚖️ Auto-fill relevance labels with Groq (LLM-as-a-Judge)"):
+        with st.spinner(f"Judging candidate docs with {groq_model}..."):
+            try:
+                judged_ids = judge_queries_with_groq(
+                    groq_api_key, groq_model, QUERIES, tfidf_sim, embed_sim, K, doc_ids, documents
+                )
+                updated = st.session_state.labels_df.copy()
+                updated["Relevant doc IDs"] = judged_ids
+                st.session_state.labels_df = updated
+                st.rerun()
+            except Exception as e:
+                st.error(f"Groq Judge Error: {e}")
+
     if y_true.sum() == 0:
-        st.info("Add at least one relevant doc ID in the labels editor above to see the evaluation.")
+        st.info("Add at least one relevant doc ID in the labels editor above (or use Groq LLM-as-a-Judge) to see the evaluation.")
     else:
         cm_t, sum_t = evaluate(tfidf_sim, y_true, K, "TF-IDF")
         cm_e, sum_e = evaluate(embed_sim, y_true, K, "Sentence Embeddings")
